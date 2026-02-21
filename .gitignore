@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+env/
+
+# OS/editor
+.DS_Store
+.vscode/
+
+# Streamlit local
+.streamlit/
+
+# Database (não subir)
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
