@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, date, time, timedelta
@@ -122,10 +123,81 @@ label{ color: rgba(242,242,242,.82) !important; }
 
 hr{ border-color: rgba(255,122,24,.20) !important; }
 .kb-caption{ color: var(--kb-muted); font-size: 12px; }
+
+/* animated check */
+.kb-checkwrap{display:flex;flex-direction:column;align-items:center;gap:8px;padding:18px 0;}
+.kb-check{
+  width:82px;height:82px;border-radius:999px;
+  border:2px solid rgba(255,122,24,.35);
+  background: rgba(255,122,24,.12);
+  display:flex;align-items:center;justify-content:center;
+  box-shadow:0 12px 28px rgba(0,0,0,.25);
+}
+.kb-check svg{width:44px;height:44px}
+.kb-check path{
+  stroke: #ff9a3d;
+  stroke-width: 7;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  animation: kbDraw .6s ease-out forwards;
+}
+@keyframes kbDraw{
+  to{ stroke-dashoffset: 0; }
+}
+.kb-checktext{font-weight:900}
 </style>
 """,
     unsafe_allow_html=True,
 )
+
+# =========================================================
+# HELPERS
+# =========================================================
+def normalize_whatsapp(raw: str) -> str:
+    """
+    Retorna apenas dígitos. Ex: "(62) 9 9999-9999" -> "62999999999"
+    """
+    digits = re.sub(r"\D+", "", raw or "")
+    return digits
+
+def is_valid_br_whatsapp_digits(digits: str) -> bool:
+    """
+    Brasil: DDD (2) + número (8 ou 9).
+    - Fixo: 10 dígitos (DDD + 8)
+    - Cel: 11 dígitos (DDD + 9)
+    Aqui aceitamos 10 ou 11.
+    """
+    if not digits:
+        return False
+    if len(digits) not in (10, 11):
+        return False
+    # DDD não pode começar com 0
+    if digits[0] == "0" or digits[1] == "0":
+        return False
+    return True
+
+def format_whatsapp(digits: str) -> str:
+    """
+    Formata para exibição: (DD) 9xxxx-xxxx ou (DD) xxxx-xxxx
+    """
+    d = digits or ""
+    if len(d) == 11:
+        return f"({d[0:2]}) {d[2]}{d[3:7]}-{d[7:11]}"
+    if len(d) == 10:
+        return f"({d[0:2]}) {d[2:6]}-{d[6:10]}"
+    return digits
+
+def whatsapp_link(digits: str) -> str:
+    """
+    wa.me link (sem +). Brasil: "55" + digits
+    """
+    d = normalize_whatsapp(digits)
+    if not d:
+        return ""
+    return f"https://wa.me/55{d}"
 
 # =========================================================
 # DB
@@ -212,6 +284,30 @@ def set_user_password(email: str, new_password: str):
     ph = bcrypt.hashpw(new_password.encode("utf-8"), bcrypt.gensalt())
     with closing(get_conn()) as conn:
         conn.execute("UPDATE users SET password_hash = ? WHERE email = ?", (ph, email.strip().lower()))
+        conn.commit()
+
+def list_clients():
+    with closing(get_conn()) as conn:
+        rows = conn.execute("""
+            SELECT id, name, email, phone, created_at_iso
+            FROM users
+            WHERE role='client'
+            ORDER BY name COLLATE NOCASE ASC
+        """).fetchall()
+    return rows
+
+def update_client(client_id: int, name: str, email: str, phone: str):
+    with closing(get_conn()) as conn:
+        conn.execute("""
+            UPDATE users
+            SET name = ?, email = ?, phone = ?
+            WHERE id = ? AND role='client'
+        """, (name.strip(), email.strip().lower(), phone.strip(), client_id))
+        conn.commit()
+
+def delete_client(client_id: int):
+    with closing(get_conn()) as conn:
+        conn.execute("DELETE FROM users WHERE id = ? AND role='client'", (client_id,))
         conn.commit()
 
 # =========================================================
@@ -307,6 +403,16 @@ def list_appointments_between(start_dt: datetime, end_dt: datetime):
         """, (start_dt.astimezone(TZ).isoformat(), end_dt.astimezone(TZ).isoformat())).fetchall()
     return rows
 
+def list_user_appointments(user_id: int):
+    with closing(get_conn()) as conn:
+        rows = conn.execute("""
+            SELECT a.id, a.start_iso, a.service, a.created_at_iso
+            FROM appointments a
+            WHERE a.user_id = ?
+            ORDER BY a.start_iso DESC
+        """, (user_id,)).fetchall()
+    return rows
+
 def get_occupied_start_isos_for_day(day: date):
     day_start = datetime.combine(day, time(0, 0), tzinfo=TZ)
     day_end = day_start + timedelta(days=1)
@@ -333,19 +439,28 @@ init_db()
 ensure_barber_account()
 
 # =========================================================
+# SESSION
+# =========================================================
+if "user" not in st.session_state:
+    st.session_state.user = None
+
+if "just_booked" not in st.session_state:
+    st.session_state.just_booked = False
+
+if "just_booked_text" not in st.session_state:
+    st.session_state.just_booked_text = ""
+
+# =========================================================
 # HERO
 # =========================================================
 st.markdown(
     f"""
 <div class="kb-hero">
   <div class="kb-title">💈 {BRAND_NAME}</div>
-  <div class="kb-sub">Agendamento online com login privado e opção <b>Esqueci a senha</b> ✂️🪒</div>
+  <div class="kb-sub">Faça login e agende seu horário ✂️🪒</div>
   <div class="kb-badges">
     <div class="kb-badge">🗓️ Seg–Sáb</div>
     <div class="kb-badge">⏰ 09:30–20:00</div>
-    <div class="kb-badge">⏱️ Intervalos de 1h</div>
-    <div class="kb-badge">🔒 Horário bloqueia automaticamente</div>
-    <div class="kb-badge">🔐 Senha criptografada (bcrypt)</div>
   </div>
 </div>
 """,
@@ -353,132 +468,164 @@ st.markdown(
 )
 
 # =========================================================
-# SESSION
+# AUTH UI (somente quando NÃO estiver logado)
 # =========================================================
-if "user" not in st.session_state:
-    st.session_state.user = None
+user = st.session_state.user
 
-# =========================================================
-# AUTH UI
-# =========================================================
-tabs = st.tabs(["Entrar", "Criar conta", "Esqueci a senha"])
+if not user:
+    tabs = st.tabs(["Entrar", "Criar conta", "Esqueci a senha"])
 
-with tabs[0]:
-    st.subheader("Entrar")
-    with st.form("login_form"):
-        email = st.text_input("E-mail", placeholder="voce@exemplo.com")
-        password = st.text_input("Senha", type="password")
-        ok = st.form_submit_button("Entrar")
-
-    if ok:
-        user = auth_user(email, password)
-        if user:
-            st.session_state.user = user
-            st.success(f"Bem-vindo(a), {user['name']}!")
-            st.rerun()
-        else:
-            st.error("E-mail ou senha inválidos.")
-
-with tabs[1]:
-    st.subheader("Criar conta (cliente)")
-    with st.form("signup_form"):
-        name = st.text_input("Nome *", placeholder="Ex: João Silva")
-        email = st.text_input("E-mail *", placeholder="voce@exemplo.com")
-        phone = st.text_input("WhatsApp (opcional)", placeholder="(xx) xxxxx-xxxx")
-        password = st.text_input("Senha *", type="password")
-        password2 = st.text_input("Confirmar senha *", type="password")
-        ok = st.form_submit_button("Criar conta")
-
-    if ok:
-        if not name.strip() or not email.strip() or not password:
-            st.error("Preencha nome, e-mail e senha.")
-        elif password != password2:
-            st.error("As senhas não coincidem.")
-        elif len(password) < 6:
-            st.error("Use uma senha com pelo menos 6 caracteres.")
-        else:
-            try:
-                create_user("client", name, email, phone, password)
-                st.success("Conta criada! Agora você já pode entrar na aba **Entrar**.")
-            except sqlite3.IntegrityError:
-                st.error("Esse e-mail já está cadastrado.")
-            except Exception as e:
-                st.error(f"Erro ao criar conta: {e}")
-
-with tabs[2]:
-    st.subheader("Esqueci a senha")
-    st.caption("Você recebe um código por e-mail (válido por 15 minutos).")
-
-    step = st.radio("Etapa:", ["1) Enviar código", "2) Validar e trocar senha"], horizontal=True)
-
-    if step.startswith("1"):
-        with st.form("reset_send_form"):
-            email = st.text_input("Digite seu e-mail cadastrado", placeholder="voce@exemplo.com")
-            ok = st.form_submit_button("Enviar código")
-
-        if ok:
-            with closing(get_conn()) as conn:
-                exists = conn.execute("SELECT 1 FROM users WHERE email = ?", (email.strip().lower(),)).fetchone()
-
-            # Não revelar se existe (privacidade)
-            if exists:
-                try:
-                    code = create_reset_code(email)
-                    send_email(
-                        to_email=email.strip().lower(),
-                        subject=f"{BRAND_NAME} | Código de redefinição de senha",
-                        body=(
-                            f"Seu código de redefinição de senha é: {code}\n\n"
-                            f"Ele expira em 15 minutos.\n\n"
-                            f"Se você não solicitou isso, ignore este e-mail."
-                        ),
-                    )
-                except Exception as e:
-                    st.error("Não consegui enviar o e-mail. Confira SMTP_USER/SMTP_PASS nos secrets/env.")
-                    st.exception(e)
-                    st.stop()
-
-            st.success("Se o e-mail estiver cadastrado, você receberá um código em instantes.")
-
-    else:
-        with st.form("reset_verify_form"):
+    with tabs[0]:
+        st.subheader("Entrar")
+        with st.form("login_form"):
             email = st.text_input("E-mail", placeholder="voce@exemplo.com")
-            code = st.text_input("Código (6 dígitos)", placeholder="000000")
-            new_pass = st.text_input("Nova senha", type="password")
-            new_pass2 = st.text_input("Confirmar nova senha", type="password")
-            ok = st.form_submit_button("Trocar senha")
+            password = st.text_input("Senha", type="password")
+            ok = st.form_submit_button("Entrar")
 
         if ok:
-            if new_pass != new_pass2:
+            u = auth_user(email, password)
+            if u:
+                st.session_state.user = u
+                st.success(f"Bem-vindo(a), {u['name']}!")
+                st.rerun()
+            else:
+                st.error("E-mail ou senha inválidos.")
+
+    with tabs[1]:
+        st.subheader("Criar conta (cliente)")
+
+        with st.form("signup_form"):
+            name = st.text_input("Nome *", placeholder="Ex: João Silva")
+            email = st.text_input("E-mail *", placeholder="voce@exemplo.com")
+            phone_raw = st.text_input("WhatsApp com DDD *", placeholder="(62) 99999-9999")
+            password = st.text_input("Senha *", type="password")
+            password2 = st.text_input("Confirmar senha *", type="password")
+            ok = st.form_submit_button("Criar conta")
+
+        if ok:
+            phone_digits = normalize_whatsapp(phone_raw)
+
+            if not name.strip() or not email.strip() or not password:
+                st.error("Preencha nome, e-mail e senha.")
+            elif not is_valid_br_whatsapp_digits(phone_digits):
+                st.error("WhatsApp inválido. Informe com DDD (ex: (62) 99999-9999).")
+            elif password != password2:
                 st.error("As senhas não coincidem.")
-            elif len(new_pass) < 6:
+            elif len(password) < 6:
                 st.error("Use uma senha com pelo menos 6 caracteres.")
             else:
-                if verify_reset_code(email, code):
-                    set_user_password(email, new_pass)
-                    st.success("Senha trocada com sucesso! Vá para a aba **Entrar**.")
-                else:
-                    st.error("Código inválido, expirado ou já utilizado.")
+                try:
+                    create_user("client", name, email, phone_digits, password)
+                    st.success("Conta criada! Agora você já pode entrar na aba **Entrar**.")
+                except sqlite3.IntegrityError:
+                    st.error("Esse e-mail já está cadastrado.")
+                except Exception as e:
+                    st.error(f"Erro ao criar conta: {e}")
 
-st.divider()
+    with tabs[2]:
+        st.subheader("Esqueci a senha")
+        st.caption("Você recebe um código por e-mail (válido por 15 minutos).")
+
+        step = st.radio("Etapa:", ["1) Enviar código", "2) Validar e trocar senha"], horizontal=True)
+
+        if step.startswith("1"):
+            with st.form("reset_send_form"):
+                email = st.text_input("Digite seu e-mail cadastrado", placeholder="voce@exemplo.com")
+                ok = st.form_submit_button("Enviar código")
+
+            if ok:
+                with closing(get_conn()) as conn:
+                    exists = conn.execute("SELECT 1 FROM users WHERE email = ?", (email.strip().lower(),)).fetchone()
+
+                # Não revelar se existe (privacidade)
+                if exists:
+                    try:
+                        code = create_reset_code(email)
+                        send_email(
+                            to_email=email.strip().lower(),
+                            subject=f"{BRAND_NAME} | Código de redefinição de senha",
+                            body=(
+                                f"Seu código de redefinição de senha é: {code}\n\n"
+                                f"Ele expira em 15 minutos.\n\n"
+                                f"Se você não solicitou isso, ignore este e-mail."
+                            ),
+                        )
+                    except Exception as e:
+                        st.error("Não consegui enviar o e-mail. Confira SMTP_USER/SMTP_PASS nos secrets/env.")
+                        st.exception(e)
+                        st.stop()
+
+                st.success("Se o e-mail estiver cadastrado, você receberá um código em instantes.")
+
+        else:
+            with st.form("reset_verify_form"):
+                email = st.text_input("E-mail", placeholder="voce@exemplo.com")
+                code = st.text_input("Código (6 dígitos)", placeholder="000000")
+                new_pass = st.text_input("Nova senha", type="password")
+                new_pass2 = st.text_input("Confirmar nova senha", type="password")
+                ok = st.form_submit_button("Trocar senha")
+
+            if ok:
+                if new_pass != new_pass2:
+                    st.error("As senhas não coincidem.")
+                elif len(new_pass) < 6:
+                    st.error("Use uma senha com pelo menos 6 caracteres.")
+                else:
+                    if verify_reset_code(email, code):
+                        set_user_password(email, new_pass)
+                        st.success("Senha trocada com sucesso! Vá para a aba **Entrar**.")
+                    else:
+                        st.error("Código inválido, expirado ou já utilizado.")
+
+    st.divider()
+    st.info("Faça login para agendar ou acessar o painel do barbeiro.")
+    st.stop()
 
 # =========================================================
 # APP AFTER LOGIN
 # =========================================================
-user = st.session_state.user
+colA, colB = st.columns([3, 1])
+with colA:
+    st.write(f"Logado como: **{user['name']}** ({'Cliente' if user['role']=='client' else 'Barbeiro'})")
+with colB:
+    if st.button("Sair"):
+        st.session_state.user = None
+        st.session_state.just_booked = False
+        st.session_state.just_booked_text = ""
+        st.rerun()
 
-if user:
-    colA, colB = st.columns([3, 1])
-    with colA:
-        st.write(f"Logado como: **{user['name']}** ({'Cliente' if user['role']=='client' else 'Barbeiro'})")
-    with colB:
-        if st.button("Sair"):
-            st.session_state.user = None
-            st.rerun()
+st.divider()
+
+# ======= CHECK ANIMATED CONFIRM (após agendar) =======
+if st.session_state.just_booked:
+    st.markdown(
+        f"""
+        <div class="kb-checkwrap">
+          <div class="kb-check">
+            <svg viewBox="0 0 52 52" aria-hidden="true">
+              <path d="M14 27 L22 35 L38 18"></path>
+            </svg>
+          </div>
+          <div class="kb-checktext">Agendamento confirmado ✅</div>
+          <div class="kb-caption">{st.session_state.just_booked_text}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    if st.button("Continuar"):
+        st.session_state.just_booked = False
+        st.session_state.just_booked_text = ""
+        st.rerun()
 
     st.divider()
 
-    if user["role"] == "client":
+# =========================================================
+# CLIENT VIEW
+# =========================================================
+if user["role"] == "client":
+    client_tabs = st.tabs(["📅 Agendar", "🧾 Meus agendamentos"])
+
+    with client_tabs[0]:
         st.subheader("📅 Agendar horário")
 
         today = datetime.now(TZ).date()
@@ -507,76 +654,144 @@ if user:
         if st.button("✅ Confirmar agendamento"):
             try:
                 create_appointment(selected_dt, user["id"], service)
-                st.success(f"✅ Agendado na {BRAND_NAME}: **{fmt_slot(selected_dt)}**")
-                st.balloons()
+                st.session_state.just_booked = True
+                st.session_state.just_booked_text = f"{BRAND_NAME} • {fmt_slot(selected_dt)}"
                 st.rerun()
             except sqlite3.IntegrityError:
                 st.error("Esse horário acabou de ser reservado por outra pessoa. Atualize e escolha outro.")
 
-        st.divider()
-        st.markdown('<div class="kb-caption">💡 Dica: chegue 5 min antes. Em caso de atraso, o horário pode ser repassado.</div>', unsafe_allow_html=True)
+    with client_tabs[1]:
+        st.subheader("🧾 Meus agendamentos")
 
-    else:
-        st.subheader("✂️ Agenda do barbeiro")
-
-        view = st.radio("Visualização:", ["Hoje", "Próximos 7 dias", "Escolher data"], horizontal=True)
-        now = datetime.now(TZ)
-
-        if view == "Hoje":
-            start_dt = datetime.combine(now.date(), time(0, 0), tzinfo=TZ)
-            end_dt = start_dt + timedelta(days=1)
-            title_range = now.date().strftime("%d/%m/%Y")
-
-        elif view == "Próximos 7 dias":
-            start_dt = datetime.combine(now.date(), time(0, 0), tzinfo=TZ)
-            end_dt = start_dt + timedelta(days=7)
-            title_range = f"{now.date().strftime('%d/%m/%Y')} até {(now.date()+timedelta(days=6)).strftime('%d/%m/%Y')}"
-
-        else:
-            d = st.date_input("Selecione a data:", value=now.date())
-            start_dt = datetime.combine(d, time(0, 0), tzinfo=TZ)
-            end_dt = start_dt + timedelta(days=1)
-            title_range = d.strftime("%d/%m/%Y")
-
-        st.write(f"### 💈 Agenda — **{title_range}**")
-
-        rows = list_appointments_between(start_dt, end_dt)
+        rows = list_user_appointments(user["id"])
         if not rows:
-            st.success("Nenhum cliente agendado nesse período.")
+            st.info("Você ainda não tem agendamentos.")
         else:
-            st.markdown("##### Clientes agendados")
-            for (appt_id, start_iso, service, created_iso, client_name, client_email, client_phone, client_id) in rows:
+            now = datetime.now(TZ)
+            for appt_id, start_iso, service, created_iso in rows:
                 start_local = datetime.fromisoformat(start_iso).astimezone(TZ)
+                is_past = start_local < now
+
                 with st.container(border=True):
-                    st.write(f"**🕒 {start_local.strftime('%d/%m/%Y %H:%M')}**")
-                    st.write(f"**Cliente:** {client_name}")
-                    st.write(f"**E-mail:** {client_email}")
-                    if client_phone:
-                        st.write(f"**WhatsApp:** {client_phone}")
+                    st.write(f"**🕒 {start_local.strftime('%d/%m/%Y %H:%M')}**" + ("  _(passado)_" if is_past else ""))
                     if service:
                         st.write(f"**Serviço:** {service}")
 
-                    if st.button("🗑️ Cancelar", key=f"del_{appt_id}"):
+                    if st.button("🗑️ Cancelar", key=f"client_del_{appt_id}"):
                         delete_appointment(appt_id)
                         st.success("Agendamento cancelado.")
                         st.rerun()
 
-        st.divider()
-        st.markdown(
-            '<div class="kb-caption">⚠️ Segurança: configure BARBER_EMAIL/BARBER_PASSWORD nos secrets/env e não use o padrão.</div>',
-            unsafe_allow_html=True,
-        )
+# =========================================================
+# BARBER VIEW
+# =========================================================
 else:
-    st.info("Faça login para agendar ou acessar o painel do barbeiro.")
-    st.markdown(
-        '<div class="kb-caption">🔐 Senhas são armazenadas com hash (bcrypt). Reset usa código por e-mail com expiração.</div>',
-        unsafe_allow_html=True,
-    )
+    barber_tabs = st.tabs(["✂️ Agenda", "👥 Meus clientes"])
 
-# =========================================================
-# FOOTNOTE
-# =========================================================
-st.caption(
-    "📌 Deploy: use secrets/env para SMTP e para a conta do barbeiro. "
-    "Atenção: Streamlit Cloud pode não persistir SQLite entre restarts."
-)
+    with barber_tabs[0]:
+        st.subheader("✂️ Agenda do barbeiro")
+
+        today = datetime.now(TZ).date()
+        chosen_day = st.date_input("Selecione o dia:", value=today)
+
+        start_dt = datetime.combine(chosen_day, time(0, 0), tzinfo=TZ)
+        end_dt = start_dt + timedelta(days=1)
+        st.write(f"### 💈 Agenda — **{chosen_day.strftime('%d/%m/%Y')}**")
+
+        rows = list_appointments_between(start_dt, end_dt)
+        if not rows:
+            st.success("Nenhum cliente agendado nesse dia.")
+        else:
+            for (appt_id, start_iso, service, created_iso, client_name, client_email, client_phone, client_id) in rows:
+                start_local = datetime.fromisoformat(start_iso).astimezone(TZ)
+                phone_digits = normalize_whatsapp(client_phone or "")
+                wpp = whatsapp_link(phone_digits) if phone_digits else ""
+
+                with st.container(border=True):
+                    st.write(f"**🕒 {start_local.strftime('%H:%M')}**")
+                    st.write(f"**Cliente:** {client_name}")
+                    st.write(f"**E-mail:** {client_email}")
+
+                    if phone_digits:
+                        col1, col2 = st.columns([3, 1])
+                        with col1:
+                            st.write(f"**WhatsApp:** {format_whatsapp(phone_digits)}")
+                        with col2:
+                            st.markdown(
+                                f'<div style="padding-top:6px"><a href="{wpp}" target="_blank" style="text-decoration:none">💬 WhatsApp</a></div>',
+                                unsafe_allow_html=True,
+                            )
+
+                    if service:
+                        st.write(f"**Serviço:** {service}")
+
+                    if st.button("🗑️ Cancelar", key=f"barber_del_{appt_id}"):
+                        delete_appointment(appt_id)
+                        st.success("Agendamento cancelado.")
+                        st.rerun()
+
+    with barber_tabs[1]:
+        st.subheader("👥 Meus clientes")
+
+        clients = list_clients()
+        if not clients:
+            st.info("Nenhum cliente cadastrado ainda.")
+        else:
+            st.caption("Você pode editar os dados do cliente ou excluir (isso remove também os agendamentos dele).")
+
+            for (cid, cname, cemail, cphone, ccreated) in clients:
+                phone_digits = normalize_whatsapp(cphone or "")
+                wpp = whatsapp_link(phone_digits) if phone_digits else ""
+
+                with st.expander(f"{cname} — {cemail}", expanded=False):
+                    st.write(f"**ID:** {cid}")
+                    if phone_digits:
+                        colw1, colw2 = st.columns([3, 1])
+                        with colw1:
+                            st.write(f"**WhatsApp:** {format_whatsapp(phone_digits)}")
+                        with colw2:
+                            st.markdown(
+                                f'<div style="padding-top:6px"><a href="{wpp}" target="_blank" style="text-decoration:none">💬 WhatsApp</a></div>',
+                                unsafe_allow_html=True,
+                            )
+                    else:
+                        st.write("**WhatsApp:** (não informado)")
+
+                    st.divider()
+
+                    with st.form(f"edit_client_{cid}"):
+                        new_name = st.text_input("Nome", value=cname, key=f"nm_{cid}")
+                        new_email = st.text_input("E-mail", value=cemail, key=f"em_{cid}")
+                        new_phone_raw = st.text_input(
+                            "WhatsApp com DDD",
+                            value=format_whatsapp(phone_digits) if phone_digits else "",
+                            key=f"ph_{cid}",
+                            placeholder="(62) 99999-9999",
+                        )
+
+                        colx, coly = st.columns([2, 1])
+                        with colx:
+                            save = st.form_submit_button("💾 Salvar alterações")
+                        with coly:
+                            delete = st.form_submit_button("🗑️ Excluir cliente")
+
+                    if save:
+                        nd = normalize_whatsapp(new_phone_raw)
+                        if not new_name.strip() or not new_email.strip():
+                            st.error("Nome e e-mail são obrigatórios.")
+                        elif nd and not is_valid_br_whatsapp_digits(nd):
+                            st.error("WhatsApp inválido. Informe com DDD (ex: (62) 99999-9999).")
+                        else:
+                            try:
+                                update_client(cid, new_name, new_email, nd)
+                                st.success("Cliente atualizado.")
+                                st.rerun()
+                            except sqlite3.IntegrityError:
+                                st.error("Esse e-mail já está em uso por outro usuário.")
+                            except Exception as e:
+                                st.error(f"Erro ao atualizar: {e}")
+
+                    if delete:
+                        delete_client(cid)
+                        st.success("Cliente excluído.")
+                        st.rerun()
